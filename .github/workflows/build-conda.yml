@@ -1,0 +1,101 @@
+name: Build Conda Windows installer
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish Conda installer as a GitHub release (after review)'
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CONDA_SOLVER: classic
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: conda-incubator/setup-miniconda@v4
+        with:
+          miniforge-version: latest
+          activate-environment: fee-builder
+          python-version: '3.12'
+          channels: conda-forge
+          channel-priority: strict
+          conda-remove-defaults: 'true'
+      - name: Install Conda packaging tools
+        shell: powershell
+        run: |
+          conda install --yes --override-channels -c conda-forge conda-build conda-index constructor conda-standalone nsis
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install Conda build tools' }
+      - name: Verify version and run application regression tests
+        shell: powershell
+        run: |
+          python installer/check_version.py
+          if ($LASTEXITCODE -ne 0) { throw 'Version check failed' }
+          python -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { throw 'Python tests failed' }
+          Get-ChildItem tests/test_*.js | ForEach-Object { node $_.FullName; if ($LASTEXITCODE -ne 0) { throw 'JavaScript tests failed' } }
+      - name: Build self-contained Conda installer
+        shell: powershell
+        run: |
+          python installer/build_conda.py
+          if ($LASTEXITCODE -ne 0) { throw 'Conda installer build failed' }
+      - name: Install and smoke-test the bundled runtime and shortcuts
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          $setup = (Resolve-Path "release/conda/FireEnvironmentExplorer_Conda_Setup_$version.exe").Path
+          $prefix = Join-Path $env:RUNNER_TEMP 'FEECondaSmoke'
+          $process = Start-Process -FilePath $setup -ArgumentList "/S /InstallationType=JustMe /AddToPath=0 /RegisterPython=0 /NoShortcuts=0 /D=$prefix" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installation failed: $($process.ExitCode)" }
+          $python = Join-Path $prefix 'python.exe'
+          $launcher = Join-Path $prefix 'fee_app/conda_launcher.py'
+          if (-not (Test-Path $python) -or -not (Test-Path $launcher)) { throw 'Installed runtime or app missing' }
+          & $python $launcher --smoke-test
+          if ($LASTEXITCODE -ne 0) { throw 'Installed application smoke test failed' }
+          $desktop = [Environment]::GetFolderPath('DesktopDirectory')
+          $programs = [Environment]::GetFolderPath('Programs')
+          $desktopLink = Get-ChildItem -Path $desktop -Filter '*.lnk' -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -eq 'Fire Environment Explorer (Conda)' } | Select-Object -First 1
+          $menuLink = Get-ChildItem -Path $programs -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -eq 'Fire Environment Explorer (Conda)' } | Select-Object -First 1
+          if (-not $desktopLink -or -not $menuLink) { throw 'Desktop or Start menu shortcut missing' }
+          $shell = New-Object -ComObject WScript.Shell
+          foreach ($link in @($desktopLink, $menuLink)) {
+            $shortcut = $shell.CreateShortcut($link.FullName)
+            if (-not (Test-Path $shortcut.TargetPath)) { throw "Invalid shortcut target: $($shortcut.TargetPath)" }
+            if ($shortcut.TargetPath -notlike "$prefix*") { throw "Unexpected shortcut target: $($shortcut.TargetPath)" }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FEE-Conda-Windows-Installer
+          path: release/conda/*
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: FEE-Conda-Windows-Installer
+          path: release/conda
+      - name: Publish Conda release and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(tr -d '\r\n' < VERSION)
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists. Bump VERSION before publishing again."
+            exit 1
+          fi
+          gh release create "$tag" release/conda/* --target "$GITHUB_SHA" --title "Fire Environment Explorer $version (Conda)" --notes-file RELEASE_NOTES.md
