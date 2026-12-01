@@ -106,12 +106,16 @@ copy /Y "%SRC_DIR%\menu.json" "%PREFIX%\Menu\fire-environment-explorer.json" >nu
 
 def run(*args):
     print('Running:', *args, flush=True)
-    # Use the actual executable in the active build environment, not a shell alias.
-    exe = (os.environ.get('CONDA_EXE') or shutil.which('conda.exe')) if args[0] == 'conda' else None
-    exe = exe or shutil.which(args[0])
-    if not exe:
-        raise RuntimeError(f'Build command missing: {args[0]}')
-    subprocess.run([exe, *map(str, args[1:])], check=True, cwd=ROOT)
+    if args[0] == 'conda':
+        # CONDA_EXE points to base on GitHub Actions. Load Conda and its
+        # build/index plugins from the Python environment running this script.
+        command = [sys.executable, '-m', 'conda', *map(str, args[1:])]
+    else:
+        exe = shutil.which(args[0], path=str(Path(sys.prefix) / 'Scripts')) or shutil.which(args[0])
+        if not exe:
+            raise RuntimeError(f'Build command missing: {args[0]}')
+        command = [exe, *map(str, args[1:])]
+    subprocess.run(command, check=True, cwd=ROOT)
 
 
 def main():
