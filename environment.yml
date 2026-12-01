@@ -1,0 +1,9 @@
+name: fee-build
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - tk
+  - pip:
+      - pyinstaller==6.12.0
